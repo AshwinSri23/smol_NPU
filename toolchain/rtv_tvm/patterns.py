@@ -1,8 +1,8 @@
 """
-patterns.py — TVM Relax BYOC subgraph pattern matching for RTV-Accel.
+patterns.py — TVM Relax BYOC subgraph pattern matching for rtv_accel.
 
 Defines the Relax Dataflow Pattern Language (DPL) patterns that claim
-subgraphs executable on the RTV-Accel NPU hardware.
+subgraphs executable on the rtv_accel NPU hardware.
 
 Pipeline:
     Relax IR Module
@@ -147,7 +147,7 @@ def get_patterns() -> List[Tuple[str, dpl.DFPattern, Dict[str, dpl.DFPattern]]]:
 
 
 def register() -> None:
-    """Register RTV-Accel patterns in TVM's global pattern registry."""
+    """Register rtv_accel patterns in TVM's global pattern registry."""
     register_patterns(get_patterns())
 
 
@@ -155,7 +155,7 @@ def partition(mod: tvm.IRModule) -> tvm.IRModule:
     """
     Run TVM's BYOC partitioning on a Relax IRModule:
     1. Convert expressions to dataflow blocks.
-    2. Match subgraphs against RTV-Accel pattern table and annotate with Codegen.
+    2. Match subgraphs against rtv_accel pattern table and annotate with Codegen.
     3. Group matched patterns into composite functions.
     """
     seq = tvm.transform.Sequential([
@@ -186,7 +186,7 @@ def _extract_shape_dtype(arg: Any) -> Tuple[List[int], str]:
 def get_offloaded_functions(mod: tvm.IRModule) -> List[Dict[str, Any]]:
     """
     Inspect a partitioned Relax module and collect details on every offloaded
-    composite function claimed by the RTV-Accel codegen.
+    composite function claimed by the rtv_accel codegen.
     """
     offloaded = []
     for gv, func in mod.functions.items():

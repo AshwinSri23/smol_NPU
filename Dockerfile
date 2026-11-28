@@ -1,8 +1,8 @@
-# Try RTV-Accel without installing anything locally:
+# Try rtv_accel without installing anything locally:
 #
-#   docker build -t rtv-accel .
-#   docker run --rm rtv-accel                      # tiny Gemma-4 on the simulated chip + the cycle sweep
-#   docker run --rm rtv-accel ctest --test-dir build --output-on-failure -R test_int4w   # any single test
+#   docker build -t rtv_accel .
+#   docker run --rm rtv_accel                      # tiny Gemma-4 on the simulated chip + the cycle sweep
+#   docker run --rm rtv_accel ctest --test-dir build --output-on-failure -R test_int4w   # any single test
 #
 # The default run uses the small random Gemma-4 that ships in the repo (no download). It is checked against the saved
 # Hugging Face reference, but it is a tiny test model: it produces random text. The real 26B model needs a 14 GB GGUF
