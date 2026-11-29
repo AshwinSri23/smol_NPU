@@ -10,6 +10,11 @@ language. Together, they allow us to show that the chip design works by running 
 we have run so far is **Gemma-4-26B-A4B**, a 26-billion-parameter mixture-of-experts model, which holds a conversation
 across several turns.
 
+Gemma is the main target, but it was not the first model. The chip and the compiler were first built and checked on
+**Qwen3-0.6B**, a small dense model, and most of the design decisions that Gemma relies on were made there, including
+the 4-bit weight format and the comparisons against Hugging Face. Qwen3 is still supported, and its tests still check
+the compiler at a real model's full dimensions.
+
 For readers who are new to this area, "The ideas you need" covers the background that the rest of this document builds
 on.
 
@@ -38,7 +43,8 @@ earlier token).
 
 **Two kinds of model appear in this project.**
 - A **dense** model uses all of its weights for every token. Qwen3-0.6B is the small dense model that the project
-  started with.
+  started with. It has 28 layers and 0.6 billion weights, which is small enough to run every layer on the simulator in
+  minutes, and as a result it is where each new part of the compiler was first checked against Hugging Face.
 - A **mixture-of-experts (MoE)** model contains many separate smaller networks ("experts") in each layer, and a small
   *router* looks at each token and selects only a few experts for it. Gemma-4-26B-A4B has 128 experts per layer and uses
   8 per token, which means only about 4 billion of its 26 billion weights are used for any one token. Since the choice
@@ -89,9 +95,10 @@ for each further layer, a process known as *relocation*, which avoids recompilin
 the cache is stored in tiles of 16 tokens, the compiler compiles two positions in each tile and *derives* the rest by
 shifting addresses.
 
-**Dense layer.** Each layer is a single program, with attention first and then the feed-forward network. The host feeds
-in the token's vector, runs the layers in order and applies the final output projection (the "lm head") to choose the
-next word.
+**Dense layer (Qwen3).** Each layer is a single program, with attention first and then the feed-forward network. The
+host feeds in the token's vector, runs the layers in order and applies the final output projection (the "lm head") to
+choose the next word. Relocation, the derived attention positions and the graph-driven compiler path were all built on
+Qwen3's dense layers first, and the MoE programs below reuse the same pieces.
 
 **MoE layer (Gemma-4).** Each layer is made up of *two* programs, with a decision between them:
 
@@ -112,6 +119,22 @@ experts.
 The Gemma file stores its weights in the **Q4_0** format, in which every 32 weights share one scale and each weight is a
 4-bit whole number. The chip has a matching mode (known as **INT4W**), which means the weights load with no loss of
 precision. Activations, the numbers that flow through the model, remain as 32-bit floats.
+
+**The 4-bit format was chosen on Qwen3, before Gemma was added.** We measured how much each format raised Qwen3-0.6B's
+perplexity on 2048 WikiText-2 tokens (FP32 scores 29.39, and lower is better), using `toolchain/quant_study.py`:
+
+| Weights | Bits per weight | Perplexity | Change from FP32 |
+|---|---|---|---|
+| BF16 | 16 | 29.39 | 0 |
+| INT8, one scale per output channel | 8 | 29.69 | +1.0% |
+| INT4, one scale per 32 weights, simple rounding | 5 | 34.88 | +19% |
+| INT4, one scale per 32 weights, GPTQ rounding | 5 | 30.77 | +4.7% |
+
+Simple rounding to 4 bits was too lossy on a model this small, so the INT4 weights for Qwen3 are rounded with
+*GPTQ* (`toolchain/quant_gptq.py`), which pushes each weight's rounding error onto the weights not yet rounded. The
+chip's INT8W and INT4W modes were added for these results, and the 32-weight group size turned out to be the same one
+that Gemma's Q4_0 file uses, so Gemma needed no new hardware. The INT4 weights for all 28 Qwen3 layers take 275 MB,
+compared with 1,762 MB in FP32.
 
 Other common formats (Q8_0, Q6_K and Q4_K) also work without any new hardware. The compiler splits each of these weights
 into one or two 4-bit *planes* plus a small correction term, and the chip then adds them back together. This approach
@@ -221,7 +244,15 @@ Sizes above 16x16 are refused, because the SRAM layout is unable to hold their t
 - A scripted three-turn chat on the full 30-layer model gave correct answers, including recalling a name from the first
   turn, and reused the saved KV cache between turns.
 - Sliding-window attention on the real model matches the reference when the window is shrunk to 5 and 21 tokens.
-- All 55 automated tests pass, including exact comparisons of each speedup against the plain version.
+- The full 28-layer Qwen3-0.6B on the chip generates exactly the same tokens as Hugging Face with BF16 weights, and with
+  INT8 or INT4 weights it matches Hugging Face running the same quantised weights (`toolchain/hf_compare.py`). This
+  comparison is also what found a missing attention scale (1/sqrt(head_dim)) that every test against our own numpy
+  references had missed, because the same misunderstanding was in both.
+- Perplexity measured on the chip matches PyTorch for Qwen3-0.6B in every weight format: 45.5234 against 45.5214 for
+  INT4 on 63 WikiText-2 tokens, with each token's log-likelihood within 1.1e-4 (`toolchain/chip_ppl.py`).
+- All 55 automated tests pass, including exact comparisons of each speedup against the plain version. Two of them load
+  the real Qwen3-0.6B checkpoint and run it at its full dimensions, one through a multi-step decode loop with a growing
+  KV cache, and both skip themselves when the checkpoint is not downloaded, as is the case in CI.
 
 **Not verified**
 - The real 1024-token sliding window has not been run past 1024 tokens, since this takes hours on the simulator.
@@ -252,7 +283,10 @@ is useful for comparing programs but should not be read as a claim about speed.
 | `toolchain/gemma4_gguf.py`, `gguf_reader.py` | Read the GGUF file and its quantisation formats |
 | `toolchain/quant_planes.py` | Splits Q4_K / Q8_0 / Q6_K weights into 4-bit planes plus a correction |
 | `toolchain/gemma4_validate.py` | Compares the chip with Hugging Face for validation |
-| `toolchain/generate.py` | The small Qwen3 text-generation demo |
+| `toolchain/generate.py` | Runs Qwen3-0.6B, and holds the simulator session that the Gemma driver also uses |
+| `toolchain/checkpoint_loader.py`, `hf_loader.py` | Load a Hugging Face Qwen3 checkpoint into the chip's layout |
+| `toolchain/hf_compare.py`, `chip_ppl.py` | Compare Qwen3 on the chip with Hugging Face: tokens, and perplexity |
+| `toolchain/quant_study.py`, `quant_gptq.py` | The Qwen3 quantisation study, and the GPTQ export of its INT4 weights |
 | `bench/` | Benchmarks, the cycle-count gate (`perf_gate.py`) and their saved results (`data/`) |
 | `.github/workflows/ci.yml` | CI: lint, GCC and Clang builds, the test matrix, sanitizers and the cycle-count gate |
 | `driver/` | An early Linux kernel driver for the chip |
