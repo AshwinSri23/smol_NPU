@@ -1,18 +1,18 @@
 {
   "expert_gemm_decode": {
-    "instrs": 46514,
-    "serial": 4422728,
-    "db": 1991008
+    "instrs": 46510,
+    "serial": 2679960,
+    "db": 388789
   },
   "expert_gemm_batch16": {
     "instrs": 46508,
-    "serial": 4886816,
-    "db": 1990756
+    "serial": 3260576,
+    "db": 576932
   },
   "tiny_gemma4_decode": {
     "instrs": 91576,
-    "serial": 12134400,
-    "db": 10249792,
+    "serial": 8578272,
+    "db": 5020016,
     "programs": 48
   }
 }

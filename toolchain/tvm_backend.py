@@ -843,17 +843,17 @@ def _elemwise_rows(compiler, rows):
         compiler.elem_rows = prev
 
 
-def _emit_a_slot_zero_fill(compiler, a_slots, emit, zero=None):
-    """With row-0-only A loads, rows 1..15 of each A SRAM slot must be zero (they feed output rows 1..15). Other
-    ops reuse these slots with full tiles, so zero them at the start of every GEMM: depth x 1 KB of loads."""
+def _emit_c_slot_zero_fill(compiler, c_slot, emit, zero=None):
+    """Decode GEMMs stream only the a_rows live rows of A through the array (COMPUTE_GEMM dim_m = a_rows), so they
+    write only those rows of C. Rows a_rows..15 of the C slot are stored with every output tile, and downstream ops
+    (RMSNorm's whole-tile REDUCE among them) need them to be exactly zero, so zero the slot once per matmul: one 1 KB
+    load. (Before, the GEMM ran all 16 rows over zero-filled A slots, which made every one-row GEMM cost a full tile.)"""
     T = compiler.tile_dim
     if zero is None:
         zero = _const_tile_fp32(compiler, T, 0.0)
-    for k, slot in enumerate(a_slots):
-        emit(opcode=Opcode.LOAD_TILE, dep_id=codegen.ROT_A_BASE + k, dram_addr=zero, sram_addr=slot,
-             dim_m=T, dim_n=T * 4, stride=T * 4, dtype=int(DType.FP32))
-    for k in range(len(a_slots)):
-        emit(opcode=Opcode.WAIT_SYNC, dep_id=codegen.ROT_A_BASE + k)
+    emit(opcode=Opcode.LOAD_TILE, dep_id=codegen.ROT_A_BASE, dram_addr=zero, sram_addr=c_slot,
+         dim_m=T, dim_n=T * 4, stride=T * 4, dtype=int(DType.FP32))
+    emit(opcode=Opcode.WAIT_SYNC, dep_id=codegen.ROT_A_BASE)
 
 
 def _emit_matmul_bf16w_fp32(compiler, M, N, K, a_addr, b_addr, c_addr, a_stride=None,
@@ -901,7 +901,7 @@ def _emit_matmul_bf16w_fp32(compiler, M, N, K, a_addr, b_addr, c_addr, a_stride=
 
     a_rows = _gemm_a_rows(compiler)
     if a_rows < T:
-        _emit_a_slot_zero_fill(compiler, a_slots, emit)
+        _emit_c_slot_zero_fill(compiler, c_slot, emit)
     for i in range(min(depth - 1, len(steps))):
         load(i)
     for i, (jn, kn) in enumerate(steps):
@@ -910,7 +910,7 @@ def _emit_matmul_bf16w_fp32(compiler, M, N, K, a_addr, b_addr, c_addr, a_stride=
         emit(opcode=Opcode.WAIT_SYNC, dep_id=codegen.ROT_A_BASE + i % depth)
         emit(opcode=Opcode.WAIT_SYNC, dep_id=codegen.ROT_B_BASE + i % depth)
         emit(opcode=Opcode.COMPUTE_GEMM, dep_id=1, sram_addr=a_slots[i % depth],
-             stride=b_slots[i % depth], dim_m=T, dim_n=T, dim_k=T,
+             stride=b_slots[i % depth], dim_m=a_rows, dim_n=T, dim_k=T,
              accumulate=(kn > 0), c_slot=0, dtype=int(DType.BF16W))
         if kn == kt - 1:
             emit(opcode=Opcode.STORE_TILE, dram_addr=c_addr + jn * T * 4, sram_addr=c_slot,
@@ -985,7 +985,7 @@ def _emit_matmul_int8w_fp32(compiler, M, N, K, a_addr, b_addr, c_addr, a_stride=
 
     a_rows = _gemm_a_rows(compiler)
     if a_rows < T:
-        _emit_a_slot_zero_fill(compiler, a_slots, emit)
+        _emit_c_slot_zero_fill(compiler, c_slot, emit)
     for i in range(min(depth - 1, len(steps))):
         load(i)
     for i, (jn, kn) in enumerate(steps):
@@ -997,7 +997,7 @@ def _emit_matmul_int8w_fp32(compiler, M, N, K, a_addr, b_addr, c_addr, a_stride=
         emit(opcode=Opcode.WAIT_SYNC, dep_id=codegen.ROT_A_BASE + i % depth)
         emit(opcode=Opcode.WAIT_SYNC, dep_id=codegen.ROT_B_BASE + i % depth)
         emit(opcode=Opcode.COMPUTE_GEMM, dep_id=1, sram_addr=a_slots[i % depth],
-             stride=b_slots[i % depth], dim_m=T, dim_n=T, dim_k=T,
+             stride=b_slots[i % depth], dim_m=a_rows, dim_n=T, dim_k=T,
              accumulate=(kn > 0), c_slot=0, dtype=int(DType.INT8W))
         if kn == kt - 1:
             # Dequantise while C is still in SRAM: C *= scale tile (EXEC_ALU ELEMWISE_MUL,
@@ -1135,7 +1135,7 @@ def _emit_matmul_int4w_fp32_raw(compiler, M, N, K, a_addr, b_addr, c_addr, group
 
     a_rows = _gemm_a_rows(compiler)
     if a_rows < T:
-        _emit_a_slot_zero_fill(compiler, a_slots, emit, zero_addr)
+        _emit_c_slot_zero_fill(compiler, c_slot, emit, zero_addr)
     for i in range(min(depth - 1, len(steps))):
         load(i)
     for i, (jn, kn) in enumerate(steps):
@@ -1148,7 +1148,7 @@ def _emit_matmul_int4w_fp32_raw(compiler, M, N, K, a_addr, b_addr, c_addr, group
             emit(opcode=Opcode.WAIT_SYNC, dep_id=4 + g % 4)
         emit(opcode=Opcode.COMPUTE_GEMM, dep_id=1, sram_addr=a_slots[i % depth],
              stride=b_slots[i % depth], dram_addr=scale_slots[g % 4],
-             dim_m=T, dim_n=T, dim_k=T, accumulate=(kn > 0), c_slot=0, dtype=int(DType.INT4W))
+             dim_m=a_rows, dim_n=T, dim_k=T, accumulate=(kn > 0), c_slot=0, dtype=int(DType.INT4W))
         if kn == kt - 1:
             emit(opcode=Opcode.STORE_TILE, dram_addr=c_addr + jn * T * 4, sram_addr=c_slot,
                  dim_m=T, dim_n=T * 4, stride=N * 4, dtype=int(DType.FP32))

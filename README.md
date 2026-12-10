@@ -177,7 +177,7 @@ cmake -B build && cmake --build build
 cd build && ctest
 ```
 
-The suite contains 55 tests and takes about three and a half minutes. It compares the chip's results with independent
+The suite contains 56 tests and takes about three and a half minutes. It compares the chip's results with independent
 calculations, including a small random Gemma-4 against Hugging Face's reference.
 
 GitHub Actions runs the same suite on every push and pull request, with each test as its own parallel job, and it also
@@ -226,7 +226,9 @@ above.
 
 **Benchmarks.** `bench/matmul_sweep.py` measures the effect of prefetch depth, memory bandwidth and latency, and batch
 size on one real Gemma expert matrix multiplication, while `bench/precision_study.py` estimates what BF16, FP16 and FP8
-activations would do to the real model. All of these numbers are simulator cycles or an emulation, not measurements on
+activations would do to the real model. `bench/roofline.py` places each program against the chip's compute and
+bandwidth limits, and `bench/scalesim_check.py` compares the array timing with SCALE-Sim (it needs SCALE-Sim installed
+separately, so it does not run in CI). All of these numbers are simulator cycles or an emulation, not measurements on
 silicon.
 
 **Another array size.** The size of the PE array is a single number in the chip configuration, and
@@ -250,7 +252,12 @@ Sizes above 16x16 are refused, because the SRAM layout is unable to hold their t
   references had missed, because the same misunderstanding was in both.
 - Perplexity measured on the chip matches PyTorch for Qwen3-0.6B in every weight format: 45.5234 against 45.5214 for
   INT4 on 63 WikiText-2 tokens, with each token's log-likelihood within 1.1e-4 (`toolchain/chip_ppl.py`).
-- All 55 automated tests pass, including exact comparisons of each speedup against the plain version. Two of them load
+- The systolic-array timing matches [SCALE-Sim](https://github.com/scalesim-project/SCALE-Sim), an independent
+  simulator, exactly for each tile on 43 shapes covering 16x16 and 8x8 arrays, from 1 to 16 rows, and one real Gemma
+  expert (`bench/scalesim_check.py`). The remaining difference is that this chip double-buffers its weights and starts
+  each tile before the previous one drains, while SCALE-Sim runs tiles strictly one after another. Over 16 tiles this
+  makes SCALE-Sim about 3x slower.
+- All 56 automated tests pass, including exact comparisons of each speedup against the plain version. Two of them load
   the real Qwen3-0.6B checkpoint and run it at its full dimensions, one through a multi-step decode loop with a growing
   KV cache, and both skip themselves when the checkpoint is not downloaded, as is the case in CI.
 
@@ -258,7 +265,8 @@ Sizes above 16x16 are refused, because the SRAM layout is unable to hold their t
 - The real 1024-token sliding window has not been run past 1024 tokens, since this takes hours on the simulator.
 - Q4_K, Q8_0 and Q6_K have not been run on a real model file, since none was available, and have only been tested on
   small random models.
-- Nothing has been run on real silicon, as this project is simulation only.
+- Nothing has been run on real silicon, as this project is simulation only. The cycle model's DRAM is a fixed latency at a
+  fixed bandwidth, so it does not model bank conflicts or row hits.
 
 ## Speed
 
@@ -268,10 +276,29 @@ On a laptop with 8 cores, generation takes about **3.4 seconds per token** for t
 compiled programs for each layer. The figure was 4.8 s per token before two changes were made. First, each layer type's
 program is now analysed once and reused for all 30 layers, and second, the SwiGLU activation now moves one row rather
 than a 16-row tile during decode, which reduced DRAM traffic from 6.15 to 3.94 GB per token. It is worth noting that
-this is the speed of the *simulator* on a laptop rather than the speed of the chip. The chip's own timing is given by
-the simulator's cycle model, at about 3.5 billion cycles per token (2.11x fewer than without prefetching). However, this
-model charges every decode matrix multiplication for a full 16x16 tile even when only one row holds data, so the figure
-is useful for comparing programs but should not be read as a claim about speed.
+this is the speed of the *simulator* on a laptop rather than the speed of the chip.
+
+**The chip's own speed** comes from the simulator's cycle model. For the real Gemma-4-26B-A4B at batch 1, decoding takes
+about **817 million cycles per token**, which is about 0.82 s per token (1.2 tokens/s) at the configured 1 GHz. This
+figure is extrapolated to all 30 layers from a 6-layer run (`bench/gemma_moe_metrics.py`). Prefetching makes it 5.66x
+faster than running every instruction one after another.
+
+The cycle model treats the 16x16 array as weight-stationary. A matrix multiplication with M rows occupies the array for
+max(M, 16) cycles, and its results arrive 16 + M - 2 cycles later, while the next one is already starting. Weights are
+double-buffered, as in TPU v1. Loads and stores share one DMA engine at 16 bytes per cycle with a 120-cycle DRAM latency,
+and stores do not stall the core. Vector operations process 16 elements per cycle. `toolchain/rtv_tvm/test_timing_model.py`
+checks these rules against cycle counts worked out by hand.
+
+![rtv_accel roofline](bench/data/roofline.png)
+
+**Where the time goes** (`bench/roofline.py`). Each token moves 3.94 GB from DRAM, so DRAM bandwidth alone sets a floor
+of about 246 million cycles. Decode reaches about 30% of that limit (32% on the attention side, 28% on the experts).
+About 72% of its cycles are spent waiting for loads to arrive. The cause is that the compiler can prefetch at most 4
+tiles ahead, because each operand has only 4 dependency tags, which is not enough to cover a 120-cycle DRAM latency when
+each tile computes in about 16 cycles. For a single expert matrix multiplication, increasing the batch from 1 to 16 rows
+moves it from 29% to 99.8% of the bandwidth limit. However, most of that traffic reloads the same activation tile
+(9.2 MB of activations against 1.1 MB of weights), so a different loop order would do the same work with far less data.
+Both are the next things to fix.
 
 ## Where things are
 

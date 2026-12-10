@@ -41,7 +41,14 @@ def hal_with(wd, **over):
 
 
 def cycles(M, depth, a_rows, hal_over, rng):
-    """(serial, db) simulator cycles for C(M,N) = A(M,K) @ dequant(B(K,N))."""
+    """(serial, db, instructions) simulator cycles for C(M,N) = A(M,K) @ dequant(B(K,N))."""
+    st = stats(M, depth, a_rows, hal_over, rng)
+    return st["serial"], st["db"], st["instrs"]
+
+
+def stats(M, depth, a_rows, hal_over, rng):
+    """rtv_sim's full timing report for the expert GEMM: serial, db, instrs, macs, ld_bytes, st_bytes, pe_busy,
+    vec_busy, dma_busy, stall_load, stall_store, stall_drain."""
     comp = NPUCompiler(HAL)
     comp.dtype = DType.FP32
     comp.instruction_stream = bytearray()
@@ -66,8 +73,9 @@ def cycles(M, depth, a_rows, hal_over, rng):
                            capture_output=True, text=True)
         if r.returncode != 0:
             raise RuntimeError(r.stdout[-300:] + r.stderr[-300:])
-        return (int(re.search(r"serial\s+(\d+)", r.stdout).group(1)), int(re.search(r"\bdb\s+(\d+)", r.stdout).group(1)),
-                len(comp.instruction_stream) // 16)
+        kv = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", next(ln for ln in r.stdout.splitlines() if "macs=" in ln))}
+        return dict(kv, serial=int(re.search(r"serial\s+(\d+)", r.stdout).group(1)),
+                    db=int(re.search(r"\bdb\s+(\d+)", r.stdout).group(1)), instrs=len(comp.instruction_stream) // 16)
 
 
 def main():

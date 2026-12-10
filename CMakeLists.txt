@@ -124,6 +124,7 @@ if(EXISTS ${RTV_TVM_PY})
         e2e_migrated             # e2e_test.py's FP32 cases, re-verified here
         test_gqa_attention       # multi-head / GQA, one real query replicated
         test_gemm_double_buffer  # K-tile double buffering, real cycle-count win
+        test_timing_model        # rtv_sim cycle model vs hand-computed counts (GEMM, DMA, posted stores, vector ops)
         test_attention_multitile # seq_k/head_dim spanning >1 tile
         test_transformer_layer   # full layer(s), ping-ponged DRAM buffers
         test_dram_builder        # build_model_dram_image/finalize_dram_image

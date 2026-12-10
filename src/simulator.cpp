@@ -141,6 +141,10 @@ int main(int argc, char* argv[]) {
     // config already declares (bus_width_bits / 8; 128 bits = 16 B/cycle).
     const uint32_t bus_bytes = std::max<uint32_t>(1, json_read_uint(config_path, "bus_width_bits", 128) / 8);
     const uint32_t dma_bpc   = std::max<uint32_t>(1, json_read_uint(config_path, "dram_bytes_per_cycle", bus_bytes));
+    // PE array edge (P x P MACs) and the width of the vector path that runs EXEC_ALU / REDUCE / SCALAR_ALU (one row
+    // of up to `vec_lanes` elements per cycle; defaults to the array edge, the width of the array's row interface).
+    const uint32_t pe_dim    = std::max<uint32_t>(1, json_read_uint(config_path, "pe_array_dim", 16));
+    const uint32_t vec_lanes = std::max<uint32_t>(1, json_read_uint(config_path, "vector_lanes", pe_dim));
 
     // ── Load instruction stream ───────────────────────────────────────────────
     InstructionDispatcher disp;
@@ -156,6 +160,7 @@ int main(int argc, char* argv[]) {
     std::printf("config   : %s\n", config_path.c_str());
     std::printf("instrs   : %zu\n", n_instr);
     std::printf("dram     : %zu MiB  (latency %u cycles, %u B/cycle shared DMA)\n", dram_mb, dram_latency, dma_bpc);
+    std::printf("compute  : %ux%u PE array (weight-stationary), %u-lane vector path\n", pe_dim, pe_dim, vec_lanes);
 
     // ── Hardware models ───────────────────────────────────────────────────────
     MemoryController mem(dram_latency);
@@ -213,18 +218,32 @@ int main(int argc, char* argv[]) {
         return (static_cast<uint64_t>(d.dram_hi) << 32) | d.dram_addr;
     };
 
-    // ── Cycle-accurate timing model ───────────────────────────────────────────
+    // ── Timing model ──────────────────────────────────────────────────────────
     //
-    // sim_clock  — current simulated time; advanced by blocking operations and
-    //              by WAIT_SYNC when the in-flight DMA hasn't finished yet.
+    // An in-order core issues one instruction at a time to three units: one DMA engine, the P x P PE array, and a
+    // vector path. What each instruction costs:
     //
-    // dep_done[] — completion cycle for each DMA dep_id (4-bit tag → 0-15).
-    //              LOAD_TILE sets dep_done[dep_id] = sim_clock + latency
-    //              without advancing sim_clock (DMA is non-blocking).
-    //              WAIT_SYNC advances sim_clock to dep_done[dep_id] if needed.
+    //   LOAD_TILE     non-blocking. Queues on the single DMA engine (bytes / dram_bytes_per_cycle of transfer, one
+    //                 transfer at a time) and completes dram_latency later; only WAIT_SYNC on its dep_id stalls.
+    //   STORE_TILE    posted write. The core waits for its turn on the DMA engine and for the tile to be read out of
+    //                 SRAM (the transfer time), but not for the DRAM write latency.
+    //   COMPUTE_GEMM  weight-stationary systolic array. The K x N weight tile shifts in one row per cycle (K cycles)
+    //                 into double-buffered weight registers, overlapping the previous GEMM; then the M rows of A
+    //                 stream through, one per cycle. Issue occupancy is max(M, K). The last row's results reach C
+    //                 another min(M, K) + N - 2 cycles later (the array's fill/drain skew), which back-to-back GEMMs
+    //                 hide; an instruction that reads SRAM (STORE / EXEC_ALU / REDUCE / SCALAR_ALU) waits for it.
+    //   EXEC_ALU,     the vector path: one row of up to vec_lanes elements per cycle, M x ceil(N / vec_lanes)
+    //   REDUCE,       cycles; REDUCE adds a log2(vec_lanes) adder-tree latency and SCALAR_ALU a 4-cycle scalar read /
+    //   SCALAR_ALU    special-function latency.
+    //   WAIT_SYNC     stalls until that dep_id's load has landed.
     //
-    // serial_cycles — hypothetical cost with zero overlap (LOAD always blocks,
-    //                 no DMA/compute concurrency). Used to compute speedup.
+    // sim_clock is the core's issue time; at the end of a program it is the program's cycle count ("db").
+    // serial_cycles is the same instruction mix with no overlap at all (every DMA blocks for latency + transfer,
+    // every GEMM pays its fill/drain), kept as a reference for how much overlap the schedule achieves.
+    //
+    // Simplifications, on purpose: SRAM ports, bank conflicts and address-level hazards are not modelled (the drain
+    // wait is applied to every SRAM-reading instruction, which is conservative), and the first GEMM of a program does
+    // not pay its weight preload separately.
 
     uint64_t sim_clock    = 0;
     uint64_t dep_done[16] = {};
@@ -236,6 +255,29 @@ int main(int argc, char* argv[]) {
     uint64_t dma_free      = 0;
     auto xfer_cycles       = [&](uint64_t bytes) { return (bytes + dma_bpc - 1) / dma_bpc; };
     uint64_t serial_cycles = 0;
+    uint64_t gemm_done     = 0;   // cycle the last GEMM's results are all in C
+    uint64_t store_done    = 0;   // cycle the last posted store reaches DRAM
+
+    // Where the cycles went. Busy counts are per unit and overlap each other; stall counts are cycles the core sat
+    // waiting, by cause, and together with the cycles spent issuing work they make up sim_clock.
+    struct Stats {
+        uint64_t macs = 0;        // useful multiply-accumulates: sum of M*N*K over GEMMs
+        uint64_t pe_busy = 0, vec_busy = 0, dma_busy = 0;
+        uint64_t bytes_loaded = 0, bytes_stored = 0;
+        uint64_t stall_load = 0;  // WAIT_SYNC waiting for a load to land
+        uint64_t stall_store = 0; // STORE waiting for the DMA engine and its own transfer
+        uint64_t stall_drain = 0; // an SRAM reader waiting for the systolic array to drain
+    } st;
+    auto vec_cycles = [&](uint64_t rows, uint64_t cols) { return rows * ((cols + vec_lanes - 1) / vec_lanes); };
+    uint32_t tree_depth = 0;
+    while ((1u << tree_depth) < vec_lanes) ++tree_depth;
+    // Instructions that read SRAM produced by a GEMM wait for the array to drain first.
+    auto wait_drain = [&]() {
+        if (gemm_done > sim_clock) {
+            st.stall_drain += gemm_done - sim_clock;
+            sim_clock = gemm_done;
+        }
+    };
 
     // ── Opcode counters ───────────────────────────────────────────────────────
     uint64_t cnt[8] = {};   // indexed by Decoder::Opcode value (1–7)
@@ -250,26 +292,37 @@ int main(int argc, char* argv[]) {
         const uint16_t stride = d.stride ? d.stride : d.dim_n;
         mem.load_tile(dram_addr36(d), d.sram_addr, d.dim_m, d.dim_n, stride);
 
-        const uint64_t xfer  = xfer_cycles(static_cast<uint64_t>(d.dim_m) * d.dim_n);
+        const uint64_t bytes = static_cast<uint64_t>(d.dim_m) * d.dim_n;
+        const uint64_t xfer  = xfer_cycles(bytes);
         const uint64_t start = std::max(sim_clock, dma_free);
         dma_free             = start + xfer;
         if (d.dep_id < 16) dep_done[d.dep_id] = start + xfer + dram_latency;
 
         serial_cycles += dram_latency + xfer;
+        st.dma_busy += xfer;
+        st.bytes_loaded += bytes;
         ++cnt[1];
     });
 
-    // STORE_TILE: SRAM → DRAM.
-    // Treated as blocking: the CPU cannot proceed until the write completes.
+    // STORE_TILE: SRAM → DRAM, a posted write. The core waits until the DMA
+    // engine has read the tile out of SRAM (so the slot can be reused), not
+    // for the write to reach DRAM. Later loads queue behind it on the same
+    // engine, so they still see the stored data.
     disp.on(Decoder::Opcode::STORE_TILE, [&](const Decoder::DecodedInstruction& d) {
+        wait_drain();
         const uint16_t stride = d.stride ? d.stride : d.dim_n;
         mem.store_tile(d.sram_addr, dram_addr36(d), d.dim_m, d.dim_n, stride);
 
-        const uint64_t xfer  = xfer_cycles(static_cast<uint64_t>(d.dim_m) * d.dim_n);
+        const uint64_t bytes = static_cast<uint64_t>(d.dim_m) * d.dim_n;
+        const uint64_t xfer  = xfer_cycles(bytes);
         const uint64_t start = std::max(sim_clock, dma_free);
         dma_free             = start + xfer;
-        sim_clock            = start + xfer + dram_latency;   // blocking; waits its turn
+        st.stall_store += start + xfer - sim_clock;
+        sim_clock  = start + xfer;
+        store_done = std::max(store_done, sim_clock + dram_latency);
         serial_cycles += dram_latency + xfer;
+        st.dma_busy += xfer;
+        st.bytes_stored += bytes;
         ++cnt[2];
     });
 
@@ -292,10 +345,10 @@ int main(int argc, char* argv[]) {
     // use the v1 default of 7"; any nonzero value is an explicit v1.5
     // override and passes through unchanged.
     //
-    // Cost model: dim_m * dim_n cycles.
-    // A 16×16 PE array with 16 columns processes one output row (all N cols)
-    // per K-reduction step, so for K=16 steps and M output rows:
-    //   throughput ≈ M × N cycles (= M rows × 1 row/cycle, 16 columns wide)
+    // Cost: see the timing model above. Occupancy max(M, K); results land
+    // min(M, K) + N - 2 cycles after the core moves on. (This used to be
+    // M x N cycles, i.e. 16 MACs per cycle on a 256-MAC array, and it charged
+    // a one-row decode GEMM the same as a full 16-row tile.)
     disp.on(Decoder::Opcode::COMPUTE_GEMM, [&](const Decoder::DecodedInstruction& d) {
         const uint16_t b_sram     = d.stride ? static_cast<uint16_t>(d.stride) : SRAM_WEIGHT_BASE;
         const uint16_t c_sram     = c_slot_addr(d.c_slot);
@@ -307,9 +360,14 @@ int main(int argc, char* argv[]) {
                         d.dim_m, d.dim_n, d.dim_k, d.activation, d.accumulate, scale_shift, d.dtype,
                         static_cast<uint16_t>(d.dram_addr));   // INT4W scale-row SRAM address
 
-        const uint64_t cost = static_cast<uint64_t>(d.dim_m) * d.dim_n;
-        sim_clock += cost;
-        serial_cycles += cost;
+        const uint64_t M = d.dim_m, N = d.dim_n, K = d.dim_k;
+        const uint64_t occupancy = std::max<uint64_t>(1, std::max(M, K));
+        const uint64_t drain     = std::min(M, K) + N >= 2 ? std::min(M, K) + N - 2 : 0;
+        sim_clock += occupancy;
+        gemm_done = std::max(gemm_done, sim_clock + drain);
+        serial_cycles += occupancy + drain;
+        st.pe_busy += occupancy;
+        st.macs += M * N * K;
         ++cnt[3];
     });
 
@@ -320,12 +378,14 @@ int main(int argc, char* argv[]) {
         // dram_addr doubles as an immediate-operand field for EXEC_ALU modes
         // that need a constant rather than an SRAM address (RESCALE's
         // mantissa/shift), the same way SCALAR_ALU RMS_SCALE already uses it.
+        wait_drain();
         pe.exec_alu(mem, d.sram_addr, d.dim_m, d.dim_n, d.activation, static_cast<uint16_t>(d.stride), d.dram_addr,
                     d.dtype);
 
-        const uint64_t cost = static_cast<uint64_t>(d.dim_m) * d.dim_n;
+        const uint64_t cost = vec_cycles(d.dim_m, d.dim_n);
         sim_clock += cost;
         serial_cycles += cost;
+        st.vec_busy += cost;
         ++cnt[4];
     });
 
@@ -334,7 +394,10 @@ int main(int argc, char* argv[]) {
     // "manifest": if the DMA finished during a prior COMPUTE_GEMM, the stall
     // is zero; otherwise we pay the remaining latency.
     disp.on(Decoder::Opcode::WAIT_SYNC, [&](const Decoder::DecodedInstruction& d) {
-        if (d.dep_id < 16 && dep_done[d.dep_id] > sim_clock) sim_clock = dep_done[d.dep_id];
+        if (d.dep_id < 16 && dep_done[d.dep_id] > sim_clock) {
+            st.stall_load += dep_done[d.dep_id] - sim_clock;
+            sim_clock = dep_done[d.dep_id];
+        }
         ++cnt[5];
     });
 
@@ -351,6 +414,8 @@ int main(int argc, char* argv[]) {
     // otherwise (e.g. RMSNorm on a tile sitting in the output zone).
     disp.on(Decoder::Opcode::REDUCE, [&](const Decoder::DecodedInstruction& d) {
         reject_bf16w(d);
+        wait_drain();
+        const uint64_t cost      = vec_cycles(d.dim_m, d.dim_n) + tree_depth;
         const uint16_t tile_sram = d.stride ? static_cast<uint16_t>(d.stride) : SRAM_INPUT_BASE;
         if (d.activation == Decoder::ActivationMode::REDUCE_ARGMAX) {
             // ISA v1.7: index of the FIRST maximum over a dim_m x dim_n FP32 tile (row-major),
@@ -368,9 +433,9 @@ int main(int argc, char* argv[]) {
                 if (t[i] > t[best]) best = i;
             const uint32_t out = static_cast<uint32_t>(best) * (d.dram_addr ? d.dram_addr : 1u);
             std::memcpy(mem.sram_ptr(d.sram_addr), &out, sizeof(out));
-            const uint64_t cost = static_cast<uint64_t>(d.dim_m) * d.dim_n;
             sim_clock += cost;
             serial_cycles += cost;
+            st.vec_busy += cost;
             ++cnt[6];
             return;
         }
@@ -378,9 +443,9 @@ int main(int argc, char* argv[]) {
         // scale is a sum over a whole row, which is wider than a single tile.
         pe.reduce(mem, tile_sram, d.sram_addr, d.dim_m, d.dim_n, d.accumulate, d.activation, d.dtype);
 
-        const uint64_t cost = static_cast<uint64_t>(d.dim_m) * d.dim_n;
         sim_clock += cost;
         serial_cycles += cost;
+        st.vec_busy += cost;
         ++cnt[6];
     });
 
@@ -410,13 +475,35 @@ int main(int argc, char* argv[]) {
         //   sram_addr = the 4-byte INT32 scalar
         //   stride    = the tile the scalar is applied to
         // dram_addr carries RMS_SCALE's numerator constant; unused otherwise.
+        wait_drain();
         pe.scalar_alu(mem, d.sram_addr, static_cast<uint16_t>(d.stride), d.dim_m, d.dim_n, d.activation, d.dram_addr,
                       d.dtype);
 
-        sim_clock += 4;
-        serial_cycles += 4;
+        // The scalar is applied to every element of the tile, so this is a
+        // vector pass plus the scalar read / special-function latency (it was
+        // a flat 4 cycles regardless of tile size).
+        const uint64_t cost = vec_cycles(d.dim_m, d.dim_n) + 4;
+        sim_clock += cost;
+        serial_cycles += cost;
+        st.vec_busy += cost;
         ++cnt[7];
     });
+
+    // A program is done when the core has issued everything, the array has drained and the last store has landed.
+    auto total_cycles = [&]() { return std::max({sim_clock, gemm_done, store_done}); };
+    // key=value timing breakdown, appended to the serve reply and printed in the standalone report.
+    auto stats_kv = [&]() {
+        char b[512];
+        std::snprintf(b, sizeof b,
+                      "macs=%llu ld_bytes=%llu st_bytes=%llu pe_busy=%llu vec_busy=%llu dma_busy=%llu "
+                      "stall_load=%llu stall_store=%llu stall_drain=%llu",
+                      (unsigned long long)st.macs, (unsigned long long)st.bytes_loaded,
+                      (unsigned long long)st.bytes_stored, (unsigned long long)st.pe_busy,
+                      (unsigned long long)st.vec_busy, (unsigned long long)st.dma_busy,
+                      (unsigned long long)st.stall_load, (unsigned long long)st.stall_store,
+                      (unsigned long long)st.stall_drain);
+        return std::string(b);
+    };
 
     // ── Persistent session (--serve) ──────────────────────────────────────────
     // One process holds DRAM across many programs, so weights are loaded once
@@ -462,6 +549,9 @@ int main(int argc, char* argv[]) {
                     sim_clock     = 0;
                     serial_cycles = 0;
                     dma_free      = 0;
+                    gemm_done     = 0;
+                    store_done    = 0;
+                    st            = Stats{};
                     std::fill(std::begin(dep_done), std::end(dep_done), 0);
                     std::fill(std::begin(cnt), std::end(cnt), 0);
                     disp.load_binary(prog);
@@ -473,8 +563,9 @@ int main(int argc, char* argv[]) {
                         out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
                         if (!out) throw std::runtime_error("write failed: " + d.path);
                     }
-                    std::printf("OK instrs=%zu serial=%llu db=%llu\n", disp.instruction_count(),
-                                (unsigned long long)serial_cycles, (unsigned long long)sim_clock);
+                    std::printf("OK instrs=%zu serial=%llu db=%llu %s\n", disp.instruction_count(),
+                                (unsigned long long)serial_cycles, (unsigned long long)total_cycles(),
+                                stats_kv().c_str());
                 } else {
                     throw std::runtime_error("unknown command " + cmd);
                 }
@@ -539,13 +630,29 @@ int main(int argc, char* argv[]) {
     std::printf("  SCALAR_ALU   %6llu\n", (unsigned long long)cnt[7]);
     std::printf("  ──────────────────────────────────────────────────────────\n");
     std::printf("  total instrs %6llu\n", (unsigned long long)total);
+    const uint64_t cycles = total_cycles();
     std::printf("\n── cycle estimates ──────────────────────────────────────────\n");
     std::printf("  serial      %8llu  (no overlap; DMA always blocks)\n", (unsigned long long)serial_cycles);
-    std::printf("  db          %8llu  (double-buffered; DMA overlaps GEMM)\n", (unsigned long long)sim_clock);
-    if (sim_clock > 0 && serial_cycles >= sim_clock) {
-        const double speedup = static_cast<double>(serial_cycles) / static_cast<double>(sim_clock);
+    std::printf("  db          %8llu  (overlapped: the program's cycle count)\n", (unsigned long long)cycles);
+    if (cycles > 0 && serial_cycles >= cycles) {
+        const double speedup = static_cast<double>(serial_cycles) / static_cast<double>(cycles);
         std::printf("  speedup     %8.2fx\n", speedup);
     }
+    auto pct = [&](uint64_t x) { return cycles ? 100.0 * static_cast<double>(x) / static_cast<double>(cycles) : 0.0; };
+    std::printf("\n── where the cycles went ────────────────────────────────────\n");
+    std::printf("  PE array busy   %12llu  (%5.1f%%)\n", (unsigned long long)st.pe_busy, pct(st.pe_busy));
+    std::printf("  vector busy     %12llu  (%5.1f%%)\n", (unsigned long long)st.vec_busy, pct(st.vec_busy));
+    std::printf("  DMA busy        %12llu  (%5.1f%%)\n", (unsigned long long)st.dma_busy, pct(st.dma_busy));
+    std::printf("  stall: load     %12llu  (%5.1f%%)\n", (unsigned long long)st.stall_load, pct(st.stall_load));
+    std::printf("  stall: store    %12llu  (%5.1f%%)\n", (unsigned long long)st.stall_store, pct(st.stall_store));
+    std::printf("  stall: drain    %12llu  (%5.1f%%)\n", (unsigned long long)st.stall_drain, pct(st.stall_drain));
+    std::printf("  useful MACs     %12llu  (MAC utilisation %.2f%% of %u x %u per cycle)\n",
+                (unsigned long long)st.macs,
+                cycles ? 100.0 * static_cast<double>(st.macs) / (static_cast<double>(cycles) * pe_dim * pe_dim) : 0.0,
+                pe_dim, pe_dim);
+    std::printf("  DRAM bytes      %12llu loaded, %llu stored\n", (unsigned long long)st.bytes_loaded,
+                (unsigned long long)st.bytes_stored);
+    std::printf("  %s\n", stats_kv().c_str());
 
     return 0;
 }

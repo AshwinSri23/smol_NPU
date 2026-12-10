@@ -4,6 +4,8 @@
     "sram_partitions":     2,
     "bus_width_bits":      128,
     "dram_latency_cycles": 120,
+    "vector_lanes":        8,
+    "clock_ghz":           1.0,
     "sram_latency_cycles": 1,
     "tile_size_bytes":     256,
     "model": {

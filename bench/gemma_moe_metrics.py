@@ -41,9 +41,8 @@ def worker(args):
 
     def cmd(self, line):
         r = orig_cmd(self, line)
-        if line.startswith("RUN"):
-            m = re.search(r"instrs=(\d+) serial=(\d+) db=(\d+)", r)
-            runs.append((int(m.group(1)), int(m.group(2)), int(m.group(3))))
+        if line.startswith("RUN"):    # instrs, serial, db, then the timing breakdown (macs, bytes, stalls, ...)
+            runs.append({k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", r)})
         return r
 
     def run_step(self, comp, extra_dumps=()):
@@ -71,7 +70,7 @@ def worker(args):
             progs = runs[n0:]
             assert len(progs) == 2 * len(layers), len(progs)
             out["steps"].append(dict(pos=pos, wall_s=wall, sim_side_s=sim, compile_s=wall - sim,
-                                     programs=[dict(layer=i // 2, kind="AB"[i % 2], instrs=p[0], serial=p[1], db=p[2])
+                                     programs=[dict(layer=i // 2, kind="AB"[i % 2], **p)
                                                for i, p in enumerate(progs)]))
             print(f"  pos {pos}: wall {wall:.1f}s (simulator side {sim:.1f}s, compile ~{wall - sim:.1f}s)",
                   file=sys.stderr, flush=True)
