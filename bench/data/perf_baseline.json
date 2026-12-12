@@ -1,13 +1,13 @@
 {
   "expert_gemm_decode": {
-    "instrs": 46510,
+    "instrs": 34894,
     "serial": 2679960,
-    "db": 388789
+    "db": 127820
   },
   "expert_gemm_batch16": {
-    "instrs": 46508,
+    "instrs": 34892,
     "serial": 3260576,
-    "db": 576932
+    "db": 576158
   },
   "tiny_gemma4_decode": {
     "instrs": 91576,

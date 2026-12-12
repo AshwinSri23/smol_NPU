@@ -4,7 +4,7 @@ test_int4w.py -- ISA v1.9 DType.INT4W and the compiler's INT4 (group-scaled) wei
   * INT4W is rejected by the simulator on a non-GEMM opcode
   * tvm_backend._emit_matmul_int4w_fp32 equals numpy against the DEQUANTISED
     weights (q * per-(K-group, column) scale) for 1-row and full-tile shapes, groups of
-    16 and 32, multiple K tiles and N tiles
+    16 and 32, multiple K tiles and N tiles, with the step-tagged prefetch loop (default) and the per-operand-tag loop
   * the packed blob is K*N/2 + 4*(K/group)*N bytes (about 6.4x smaller than FP32 at group 32)
   * round-to-nearest error is bounded by half a step per (group, column)
 
@@ -65,7 +65,7 @@ def case_quant_error():
     return True, f"blob {blob.nbytes} B vs fp32 {w.nbytes} B"
 
 
-def case_compiler_matmul(M, N, K, group):
+def case_compiler_matmul(M, N, K, group, step_depth=None, a_rows=None):
     sys.path.insert(0, os.path.join(ROOT, "toolchain"))
     from compiler_state import NPUCompiler, DType as CDType  # noqa: E402
     import tvm_backend  # noqa: E402
@@ -78,6 +78,8 @@ def case_compiler_matmul(M, N, K, group):
     comp.dtype = CDType.FP32
     comp.instruction_stream = bytearray()
     comp._dram_cursor = 0x180000
+    comp.int4w_prefetch_depth = step_depth     # None = the default (step tags), 0 = per-operand tags
+    comp.gemm_a_rows = a_rows
     a_addr, b_addr, c_addr = 0x1000, 0x40000, 0x100000
     tvm_backend._emit_matmul_int4w_fp32(comp, M, N, K, a_addr, b_addr, c_addr, group)
     dram = bytearray(max(0x200000, comp.dram_bytes_needed + 0x1000))
@@ -104,7 +106,11 @@ def main():
              ("matmul_16x16x32_g32", lambda: case_compiler_matmul(16, 16, 32, 32)),
              ("matmul_16x64x128_g32", lambda: case_compiler_matmul(16, 64, 128, 32)),
              ("matmul_16x48x96_g16", lambda: case_compiler_matmul(16, 48, 96, 16)),
-             ("matmul_1row_96x64_g32", lambda: case_compiler_matmul(1, 96, 64, 32))]
+             ("matmul_1row_96x64_g32", lambda: case_compiler_matmul(1, 96, 64, 32)),
+             ("step_tagged_depth12_1row_64x256_g32", lambda: case_compiler_matmul(1, 64, 256, 32, 12, 1)),
+             ("per_operand_tags_1row_64x256_g32", lambda: case_compiler_matmul(1, 64, 256, 32, 0, 1)),
+             ("per_operand_tags_16x64x128_g32", lambda: case_compiler_matmul(16, 64, 128, 32, 0)),
+             ("step_tagged_full_tile_16x48x96_g16_clamps_to_depth4", lambda: case_compiler_matmul(16, 48, 96, 16, 8))]
     n = 0
     for name, fn in cases:
         try:

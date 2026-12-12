@@ -10,6 +10,27 @@ language. Together, they allow us to show that the chip design works by running 
 we have run so far is **Gemma-4-26B-A4B**, a 26-billion-parameter mixture-of-experts model, which holds a conversation
 across several turns.
 
+## At a glance
+
+- **A real 26B model runs correctly on the chip.** Gemma-4-26B-A4B on the simulated chip agrees with the Hugging Face
+  reference: the top-5 next tokens are identical in 24 of 24 steps, and every logit is within 5.3e-5.
+- **A measured bottleneck, found and fixed.** A roofline analysis showed that decoding spent about 72% of its time
+  waiting for DRAM, because the compiler could keep only 4 steps of loads in flight. Since the chip's one DMA engine
+  completes loads in order, one dependency tag per step is enough, so the compiler now keeps 10 steps in flight with no
+  change to the instruction set. Decoding went from about **817M to 414M simulated cycles per token** (from 30% to
+  60% of the DRAM bandwidth limit).
+- **Cycle counts that are checked.** The systolic array's per-tile timing matches
+  [SCALE-Sim](https://github.com/scalesim-project/SCALE-Sim) exactly on 43 shapes, and the timing rules are pinned by
+  hand-calculated tests. Everything is simulated: nothing here has run on silicon.
+- **The whole stack:** its own instruction set, a C++ cycle-level simulator, a TVM compiler backend and an early Linux
+  driver. 56 tests run in CI, together with a gate that fails if any program's cycle count changes.
+
+![rtv_accel roofline: before and after step-tagged prefetch](bench/data/roofline.png)
+
+*Each point is a program on the simulated chip. Hollow markers are the same programs before the prefetch change.
+The sloped line is the DRAM bandwidth limit and the flat line is the 16x16 array's compute limit. Details are in
+[Speed](#speed).*
+
 Gemma is the main target, but it was not the first model. The chip and the compiler were first built and checked on
 **Qwen3-0.6B**, a small dense model, and most of the design decisions that Gemma relies on were made there, including
 the 4-bit weight format and the comparisons against Hugging Face. Qwen3 is still supported, and its tests still check
@@ -226,7 +247,7 @@ above.
 
 **Benchmarks.** `bench/matmul_sweep.py` measures the effect of prefetch depth, memory bandwidth and latency, and batch
 size on one real Gemma expert matrix multiplication, while `bench/precision_study.py` estimates what BF16, FP16 and FP8
-activations would do to the real model. `bench/roofline.py` places each program against the chip's compute and
+activations would do to the real model. `bench/prefetch_study.py` sweeps prefetch depth against DRAM latency and batch size, `bench/roofline.py` places each program against the chip's compute and
 bandwidth limits, and `bench/scalesim_check.py` compares the array timing with SCALE-Sim (it needs SCALE-Sim installed
 separately, so it does not run in CI). All of these numbers are simulator cycles or an emulation, not measurements on
 silicon.
@@ -239,10 +260,12 @@ Sizes above 16x16 are refused, because the SRAM layout is unable to hold their t
 
 **Verified**
 - The real Gemma-4-26B-A4B on the simulated chip agrees with the Hugging Face reference after every layer. Across three
-  chat prompts of eight tokens each, the top-5 token ids match in 24 of 24 cases, with logits within 5e-5. Perplexity on
-  47 WikiText tokens is 994.158 on the chip and 994.154 for the reference. This value is high because an
-  instruction-tuned model is scoring raw text, so it shows that the two agree rather than that the model performs well
-  on the text.
+  chat prompts of eight tokens each, the top-5 token ids match in 24 of 24 cases, with logits within 5.3e-5. Perplexity
+  on the first 47 tokens of the WikiText-2 test set (`bench/data/wikitext2_test_48_ids.json`) is 7122.17 on the chip
+  and 7122.17 for the reference, with each token's log-probability within 6.2e-5 (`toolchain/gemma4_validate.py`, rerun
+  on 2026-12-12 with the step-tagged prefetch loop). This value is high because an instruction-tuned model is scoring
+  raw text, the start of a Wikipedia article, so it shows that the two agree rather than that the model performs well on
+  the text.
 - A scripted three-turn chat on the full 30-layer model gave correct answers, including recalling a name from the first
   turn, and reused the saved KV cache between turns.
 - Sliding-window attention on the real model matches the reference when the window is shrunk to 5 and 21 tokens.
@@ -279,8 +302,8 @@ than a 16-row tile during decode, which reduced DRAM traffic from 6.15 to 3.94 G
 this is the speed of the *simulator* on a laptop rather than the speed of the chip.
 
 **The chip's own speed** comes from the simulator's cycle model. For the real Gemma-4-26B-A4B at batch 1, decoding takes
-about **817 million cycles per token**, which is about 0.82 s per token (1.2 tokens/s) at the configured 1 GHz. This
-figure is extrapolated to all 30 layers from a 6-layer run (`bench/gemma_moe_metrics.py`). Prefetching makes it 5.66x
+about **414 million cycles per token**, which is about 0.41 s per token (2.4 tokens/s) at the configured 1 GHz. This
+figure is extrapolated to all 30 layers from a 6-layer run (`bench/gemma_moe_metrics.py`). Prefetching makes it 11.2x
 faster than running every instruction one after another.
 
 The cycle model treats the 16x16 array as weight-stationary. A matrix multiplication with M rows occupies the array for
@@ -289,16 +312,37 @@ double-buffered, as in TPU v1. Loads and stores share one DMA engine at 16 bytes
 and stores do not stall the core. Vector operations process 16 elements per cycle. `toolchain/rtv_tvm/test_timing_model.py`
 checks these rules against cycle counts worked out by hand.
 
-![rtv_accel roofline](bench/data/roofline.png)
+**Where the time went, and the fix** (`bench/roofline.py`, `bench/prefetch_study.py`; the chart is at the top of this
+page). Each token moves 3.94 GB from DRAM, so DRAM bandwidth alone sets a floor of about 246 million cycles. Decoding
+used to reach only about 30% of that limit, and about 72% of its cycles were spent waiting for loads to arrive.
 
-**Where the time goes** (`bench/roofline.py`). Each token moves 3.94 GB from DRAM, so DRAM bandwidth alone sets a floor
-of about 246 million cycles. Decode reaches about 30% of that limit (32% on the attention side, 28% on the experts).
-About 72% of its cycles are spent waiting for loads to arrive. The cause is that the compiler can prefetch at most 4
-tiles ahead, because each operand has only 4 dependency tags, which is not enough to cover a 120-cycle DRAM latency when
-each tile computes in about 16 cycles. For a single expert matrix multiplication, increasing the batch from 1 to 16 rows
-moves it from 29% to 99.8% of the bandwidth limit. However, most of that traffic reloads the same activation tile
-(9.2 MB of activations against 1.1 MB of weights), so a different loop order would do the same work with far less data.
-Both are the next things to fix.
+The cause was the prefetch loop of the 4-bit weight matrix multiplication. Each of its 7,744 steps per expert loads an
+activation row, a weight tile and (every other step) a row of scales, and each load took its own dependency tag, so at
+most 4 steps could be in flight. A step's loads take about 134 cycles to land (120 cycles of latency and 14 of transfer)
+while a step computes in about 16, so about 9 steps have to be in flight to hide the wait. Because the chip has one DMA
+engine and it finishes loads in the order they were issued, waiting for a step's last load also covers every load
+before it. The compiler now uses one tag per step, which allows up to 12 steps in flight with no change to the
+instruction set, and the default depth is 10. The operand slots in SRAM were also packed to their real sizes (64 bytes
+for one activation row and 128 bytes for a 4-bit weight tile, instead of 1 KB each), and 10 steps use about 2.9 KB of
+the 64 KB.
+
+| | Before (4 steps in flight) | After (10 steps) | |
+|---|---|---|---|
+| One Gemma expert matrix multiplication | 388,789 cycles | 127,820 cycles | 3.04x |
+| Gemma-4-26B decode, cycles per token | ~817M | ~414M | 1.98x |
+| Gemma-4-26B decode, share of the DRAM limit | ~30% | ~60% | |
+
+The expert matrix multiplication now runs within 3% of the array's own limit, which is 16 cycles per step to shift each
+weight tile in. Results are unchanged, since the same tests and the Hugging Face comparison pass with the new loop.
+
+**What is left.** At a 240-cycle DRAM latency, 12 tags are no longer enough (about 17 would be needed), and this is the
+point at which a hardware change, such as a wider tag field or larger transfers per tag, would pay off. In the experts
+program, the expert matrix multiplications are now only about 45% of the cycles, and most of the rest is non-matrix work
+(norms, activations, routing and combining) whose loads are not prefetched. At batch 16, a single expert matrix
+multiplication is at the bandwidth limit, but most of its traffic reloads the same activation tile (it moves 9.2 MB,
+of which 7.9 MB is activations reloaded once per output column and 1.2 MB is weights), so a different loop order would
+do the same work with far less data. These are
+the next things to fix.
 
 ## Where things are
 

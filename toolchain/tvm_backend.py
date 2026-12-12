@@ -1047,6 +1047,33 @@ _INT4W_TEMPLATES = {}
 _TMPL_BASE = {"a": 1 << 32, "b": 2 << 32, "c": 3 << 32, "z": 4 << 32}
 _TMPL_SPAN = 1 << 30
 
+# Step-tagged prefetch for the INT4W GEMM (the default; compiler.int4w_prefetch_depth or RTV_INT4W_PREFETCH_DEPTH
+# override it, and 0 selects the older per-operand-tag loop).
+# The per-operand loop gives A, B and the scale rows a dependency tag each (A 8-11, B 12-15, scales 4-7), which caps it
+# at 4 steps in flight. But one DMA engine serves every load in issue order, so loads also COMPLETE in issue order: once
+# a step's last load has landed, so has everything issued before it. One tag per step is therefore enough, which frees
+# tags 4-15 for 12 steps in flight with no ISA change. The operand slots are also packed to what a step actually
+# moves (a_rows x 64 B of A, 128 B of packed B) instead of 1 KiB each, and the scale rows get a 16-entry ring in the
+# free SRAM between the wide weight zone (ends 0x7000) and ROUTE_PTR_SRAM (0x7F00).
+# Depth 10 covers the default HAL's 120-cycle DRAM latency: a step's loads land ~134 cycles after issue and a step
+# computes in ~16, so ~9 steps must be in flight (bench/prefetch_study.py). Full 16-row A tiles fit only 4 slots.
+STEP_TAG_BASE, STEP_TAGS = 4, 12
+STEP_SCALE_BASE, STEP_SCALE_SLOTS = 0x7000, 16
+INT4W_PREFETCH_DEPTH = 10
+
+
+def _int4w_step_depth(compiler, a_rows):
+    """Prefetch depth for the step-tagged loop, or 0 for the per-operand-tag loop."""
+    want = getattr(compiler, "int4w_prefetch_depth", None)
+    if want is None:
+        want = int(os.environ.get("RTV_INT4W_PREFETCH_DEPTH", INT4W_PREFETCH_DEPTH))
+    if not want:
+        return 0
+    T = compiler.tile_dim
+    zone = 4 * SRAMMap.WIDE_SLOT_BYTES
+    fit = min(STEP_TAGS, zone // (a_rows * T * 4), zone // (T * T // 2))
+    return max(2, min(want, fit))
+
 
 def _emit_matmul_int4w_fp32(compiler, M, N, K, a_addr, b_addr, c_addr, group=32, a_stride=None,
                             depth=3, indirect_b=None):
@@ -1060,7 +1087,8 @@ def _emit_matmul_int4w_fp32(compiler, M, N, K, a_addr, b_addr, c_addr, group=32,
     if (indirect_b is not None or os.environ.get("RTV_NO_GEMM_TEMPLATES") or nbytes_b >= _TMPL_SPAN
             or K * (a_stride or K) * 4 >= _TMPL_SPAN or 16 * N * 4 >= _TMPL_SPAN):
         return _emit_matmul_int4w_fp32_raw(compiler, M, N, K, a_addr, b_addr, c_addr, group, a_stride, depth, indirect_b)
-    key = (M, N, K, group, a_stride, depth, _gemm_a_rows(compiler), compiler.tile_dim)
+    key = (M, N, K, group, a_stride, depth, _gemm_a_rows(compiler), compiler.tile_dim,
+           _int4w_step_depth(compiler, _gemm_a_rows(compiler)))
     # Row-0 loads zero-fill the A SRAM slots from a constant zero tile; building it registers a constant in THIS
     # compiler, so do that here (not inside the cached template) and map the template's zero address onto it.
     zero = _const_tile_fp32(compiler, compiler.tile_dim, 0.0) if _gemm_a_rows(compiler) < compiler.tile_dim else 0
@@ -1100,13 +1128,26 @@ def _emit_matmul_int4w_fp32_raw(compiler, M, N, K, a_addr, b_addr, c_addr, group
         raise NotImplementedError(
             f"_emit_matmul_int4w_fp32 needs M <= {T}, N and K multiples of {T}, K a multiple "
             f"of group (a multiple of {T}); got M={M} N={N} K={K} group={group}")
-    depth = max(2, min(depth, codegen.MAX_PIPE_DEPTH))
+    a_rows = _gemm_a_rows(compiler)
     a_pitch = (a_stride if a_stride is not None else K) * 4
     kt, nt, kpg = K // T, N // T, group // T
-    a_slots = [SRAMMap.input_slot(i, 4) for i in range(depth)]
-    b_slots = [SRAMMap.weight_slot(i, 4) for i in range(depth)]
+    step_depth = _int4w_step_depth(compiler, a_rows)
+    if step_depth:                    # see STEP_TAG_BASE
+        depth = step_depth
+        a_slots = [SRAMMap.WIDE_INPUT_BASE + i * a_rows * T * 4 for i in range(depth)]
+        b_slots = [SRAMMap.WIDE_WEIGHT_BASE + i * T * T // 2 for i in range(depth)]
+        scale_slots = [STEP_SCALE_BASE + s * 0x40 for s in range(STEP_SCALE_SLOTS)]
+        a_tag = b_tag = s_tag = lambda i, g: STEP_TAG_BASE + i % depth  # noqa: E731
+    else:
+        depth = max(2, min(depth, codegen.MAX_PIPE_DEPTH))
+        a_slots = [SRAMMap.input_slot(i, 4) for i in range(depth)]
+        b_slots = [SRAMMap.weight_slot(i, 4) for i in range(depth)]
+        scale_slots = [SRAMMap.output_slot(1) + s * 0x40 for s in range(4)]
+        a_tag = lambda i, g: codegen.ROT_A_BASE + i % depth  # noqa: E731
+        b_tag = lambda i, g: codegen.ROT_B_BASE + i % depth  # noqa: E731
+        s_tag = lambda i, g: 4 + g % 4  # noqa: E731
+    ns = len(scale_slots)
     c_slot = SRAMMap.output_slot(0)
-    scale_slots = [SRAMMap.output_slot(1) + s * 0x40 for s in range(4)]
     scale_base = b_addr + K * N // 2
     steps = [(jn, kn) for jn in range(nt) for kn in range(kt)]
     out = compiler.instruction_stream
@@ -1120,20 +1161,19 @@ def _emit_matmul_int4w_fp32_raw(compiler, M, N, K, a_addr, b_addr, c_addr, group
 
     def load(i):
         jn, kn = steps[i]
-        emit(opcode=Opcode.LOAD_TILE, dep_id=codegen.ROT_A_BASE + i % depth,
+        g = gidx(jn, kn)
+        emit(opcode=Opcode.LOAD_TILE, dep_id=a_tag(i, g),
              dram_addr=a_addr + kn * T * 4, sram_addr=a_slots[i % depth],
              dim_m=a_rows, dim_n=T * 4, stride=a_pitch, dtype=int(DType.FP32))
-        emit(opcode=Opcode.LOAD_TILE, dep_id=codegen.ROT_B_BASE + i % depth,
+        emit(opcode=Opcode.LOAD_TILE, dep_id=b_tag(i, g),
              dram_addr=b_addr + kn * T * (N // 2) + jn * (T // 2), sram_addr=b_slots[i % depth],
              dim_m=T, dim_n=T // 2, stride=N // 2, dtype=int(DType.FP32), **ind)
         if kn % kpg == 0:             # first K tile of a group: bring in its scale row
-            g = gidx(jn, kn)
-            emit(opcode=Opcode.LOAD_TILE, dep_id=4 + g % 4,
+            emit(opcode=Opcode.LOAD_TILE, dep_id=s_tag(i, g),
                  dram_addr=scale_base + ((kn // kpg) * N + jn * T) * 4,
-                 sram_addr=scale_slots[g % 4], dim_m=1, dim_n=T * 4, stride=T * 4,
+                 sram_addr=scale_slots[g % ns], dim_m=1, dim_n=T * 4, stride=T * 4,
                  dtype=int(DType.FP32), **ind)
 
-    a_rows = _gemm_a_rows(compiler)
     if a_rows < T:
         _emit_c_slot_zero_fill(compiler, c_slot, emit, zero_addr)
     for i in range(min(depth - 1, len(steps))):
@@ -1142,12 +1182,15 @@ def _emit_matmul_int4w_fp32_raw(compiler, M, N, K, a_addr, b_addr, c_addr, group
         if i + depth - 1 < len(steps):
             load(i + depth - 1)
         g = gidx(jn, kn)
-        emit(opcode=Opcode.WAIT_SYNC, dep_id=codegen.ROT_A_BASE + i % depth)
-        emit(opcode=Opcode.WAIT_SYNC, dep_id=codegen.ROT_B_BASE + i % depth)
-        if kn % kpg == 0:
-            emit(opcode=Opcode.WAIT_SYNC, dep_id=4 + g % 4)
+        if step_depth:                # in-order completion: the step's last load covers the rest
+            emit(opcode=Opcode.WAIT_SYNC, dep_id=a_tag(i, g))
+        else:
+            emit(opcode=Opcode.WAIT_SYNC, dep_id=a_tag(i, g))
+            emit(opcode=Opcode.WAIT_SYNC, dep_id=b_tag(i, g))
+            if kn % kpg == 0:
+                emit(opcode=Opcode.WAIT_SYNC, dep_id=s_tag(i, g))
         emit(opcode=Opcode.COMPUTE_GEMM, dep_id=1, sram_addr=a_slots[i % depth],
-             stride=b_slots[i % depth], dram_addr=scale_slots[g % 4],
+             stride=b_slots[i % depth], dram_addr=scale_slots[g % ns],
              dim_m=a_rows, dim_n=T, dim_k=T, accumulate=(kn > 0), c_slot=0, dtype=int(DType.INT4W))
         if kn == kt - 1:
             emit(opcode=Opcode.STORE_TILE, dram_addr=c_addr + jn * T * 4, sram_addr=c_slot,

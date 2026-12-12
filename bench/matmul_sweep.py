@@ -81,21 +81,26 @@ def stats(M, depth, a_rows, hal_over, rng):
 def main():
     quick = "--quick" in sys.argv
     rng = np.random.default_rng(0)
-    depths = (1, 2, 3, 4)
+    depths = (2, 4, 6, 10)
     bpcs = (1, 4, 16, 64) if not quick else (16,)
     lats = (30, 120, 480) if not quick else (120,)
 
     print(f"## A. Prefetch depth x bandwidth x latency  (one expert GEMM, K={K} N={N}, batch 1, INT4W)\n")
-    print("Cycles (db = overlapped). 'x vs depth 1' is the gain from prefetching deeper.\n")
-    print("| bytes/cycle | DRAM latency | depth 1 | depth 2 | depth 3 | depth 4 | best / depth 1 |")
+    print("Cycles (db = overlapped), step-tagged prefetch (see bench/prefetch_study.py). 'best / depth 2' is the gain "
+          "from prefetching deeper.\n")
+    print("| bytes/cycle | DRAM latency | depth 2 | depth 4 | depth 6 | depth 10 | best / depth 2 |")
     print("|---|---|---|---|---|---|---|")
     for bpc in bpcs:
         for lat in lats:
             over = dict(dram_bytes_per_cycle=bpc, dram_latency_cycles=lat)
-            db = [cycles(1, d, 1, over, rng)[1] for d in depths]
+            db = []
+            for d in depths:
+                os.environ["RTV_INT4W_PREFETCH_DEPTH"] = str(d)
+                db.append(cycles(1, d, 1, over, rng)[1])
+            os.environ.pop("RTV_INT4W_PREFETCH_DEPTH")
             print(f"| {bpc} | {lat} | " + " | ".join(f"{c:,}" for c in db) + f" | {db[0] / min(db):.2f}x |")
 
-    print("\n## B. Batch size (rows sharing one load of the weights)  [16 B/cycle, 120-cycle latency, depth 3]\n")
+    print("\n## B. Batch size (rows sharing one load of the weights)  [16 B/cycle, 120-cycle latency, default depth]\n")
     print("| live rows (tokens) | db cycles | cycles per token | per-token cost vs batch 1 |")
     print("|---|---|---|---|")
     base = None

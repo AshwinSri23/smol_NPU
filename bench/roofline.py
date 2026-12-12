@@ -13,6 +13,8 @@ Programs:
   tiny Gemma-4 decode    the random tiny Gemma-4 fixture, prompt + 4 decoded tokens, all programs summed
   Gemma-4-26B A / B      the real model's decode programs (attention side / experts), from
                          bench/data/gemma_moe_metrics.json if bench/gemma_moe_metrics.py has been run
+  before (hollow)        the expert GEMM at batch 1 and the real model with the older per-operand-tag prefetch loop
+                         (RTV_INT4W_PREFETCH_DEPTH=0 / gemma_moe_metrics_per_operand_tags.json), arrows to the new points
 
 All numbers are the simulator's cycle model (src/simulator.cpp), not silicon. Run from the repo root:
     .venv-tvm/bin/python bench/roofline.py [--out bench/data/roofline.json] [--png bench/data/roofline.png]
@@ -31,6 +33,9 @@ sys.path.insert(0, os.path.join(ROOT, "bench"))
 HAL = os.path.join(ROOT, "toolchain", "hal_config.json")
 SIM = os.path.join(ROOT, "build", "rtv_sim")
 METRICS = os.path.join(ROOT, "bench", "data", "gemma_moe_metrics.json")
+# The same real-model run with the per-operand-tag prefetch loop (4 steps in flight), before step tags became the
+# default; drawn as hollow "before" markers.
+METRICS_BEFORE = os.path.join(ROOT, "bench", "data", "gemma_moe_metrics_per_operand_tags.json")
 SUM_KEYS = ("db", "serial", "macs", "ld_bytes", "st_bytes", "pe_busy", "vec_busy", "dma_busy",
             "stall_load", "stall_store", "stall_drain")
 
@@ -39,6 +44,17 @@ def expert_gemm_points():
     import matmul_sweep
     return [(f"expert GEMM, batch {m}", "expert GEMM", matmul_sweep.stats(m, 3, m, {}, np.random.default_rng(0)))
             for m in (1, 2, 4, 8, 16)]
+
+
+def before_points():
+    """The same programs with the per-operand-tag prefetch loop (depth 3, at most 4 steps in flight)."""
+    import matmul_sweep
+    os.environ["RTV_INT4W_PREFETCH_DEPTH"] = "0"
+    try:
+        out = [("expert GEMM, batch 1", "before", matmul_sweep.stats(1, 3, 1, {}, np.random.default_rng(0)))]
+    finally:
+        os.environ.pop("RTV_INT4W_PREFETCH_DEPTH")
+    return out + [(n, "before", s) for n, _, s in real_gemma_points(METRICS_BEFORE)]
 
 
 def tiny_gemma4_point():
@@ -62,12 +78,12 @@ def tiny_gemma4_point():
     return ("tiny Gemma-4 decode", "tiny Gemma-4", {k: sum(r[k] for r in runs) for k in SUM_KEYS})
 
 
-def real_gemma_points():
-    if not os.path.exists(METRICS):
+def real_gemma_points(path=METRICS):
+    if not os.path.exists(path):
         return []
-    progs = json.load(open(METRICS))["reuse"]["steps"][-1]["programs"]
+    progs = json.load(open(path))["reuse"]["steps"][-1]["programs"]
     if "macs" not in progs[0]:
-        print(f"note: {os.path.relpath(METRICS, ROOT)} predates the timing breakdown; re-run bench/gemma_moe_metrics.py",
+        print(f"note: {os.path.relpath(path, ROOT)} predates the timing breakdown; re-run bench/gemma_moe_metrics.py",
               file=sys.stderr)
         return []
     out = []
@@ -90,7 +106,7 @@ def analyse(points, P, bpc):
     return rows
 
 
-def plot(rows, P, bpc, clock, path):
+def plot(rows, before, P, bpc, clock, path):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -101,34 +117,50 @@ def plot(rows, P, bpc, clock, path):
     fig.patch.set_facecolor("white")
     ax.set_facecolor("white")
 
-    xs = np.logspace(-2, 3, 400)
+    xs = np.logspace(-1, 2, 400)
     ax.plot(xs, np.minimum(P * P, xs * bpc), color=ink2, lw=2, zorder=1)
     ridge = P * P / bpc
-    ax.annotate(f"compute roof: {P * P} MAC/cycle ({P}x{P} array)", (ridge * 1.3, P * P), xytext=(0, 6),
-                textcoords="offset points", color=ink2, fontsize=8.5)
-    ax.annotate(f"DRAM roof: {bpc} B/cycle ({bpc * clock:g} GB/s at {clock:g} GHz)", (ridge / 10, ridge / 10 * bpc),
-                xytext=(-6, 8), textcoords="offset points", ha="right", color=ink2, fontsize=8.5)
+    ax.annotate(f"compute roof: {P * P} MAC/cycle", (ridge * 1.15, P * P), xytext=(0, -14),
+                textcoords="offset points", ha="left", color=ink2, fontsize=8.5)
 
     for group, (color, marker) in style.items():
         g = [r for r in rows if r["group"] == group]
         if not g:
             continue
         x, y = [r["intensity"] for r in g], [r["achieved"] for r in g]
-        if len(g) > 1:
+        if group == "expert GEMM":   # a batch sweep: the line shows the trend; separate programs stay unjoined
             ax.plot(x, y, color=color, lw=2, zorder=2)
         ax.scatter(x, y, s=64, color=color, marker=marker, edgecolors="white", linewidths=2, zorder=3, label=group)
+    # Before -> after: hollow markers for the older prefetch loop, an arrow to the same program now.
+    for b in before:
+        a = next(r for r in rows if r["name"] == b["name"])
+        color, marker = next(v for k, v in style.items() if k == a["group"])
+        ax.scatter([b["intensity"]], [b["achieved"]], s=64, facecolors="white", edgecolors=color, linewidths=2,
+                   marker=marker, zorder=3)
+        ax.annotate("", (a["intensity"], a["achieved"]), (b["intensity"], b["achieved"]),
+                    arrowprops=dict(arrowstyle="-|>", color=color, lw=1.5, shrinkA=5, shrinkB=6), zorder=2)
+    if before:
+        ax.scatter([], [], s=64, facecolors="white", edgecolors=ink2, linewidths=2, label="before (4 tags in flight)")
     # Selective direct labels: the ends of the batch sweep and each whole-model point.
     for r in rows:
         if r["group"] == "expert GEMM" and not r["name"].endswith(("batch 1", "batch 16")):
             continue
         label = r["name"].replace("expert GEMM, ", "").replace("Gemma-4-26B ", "26B ").split(":")[0]
-        ax.annotate(f"{label}  ({r['pct_of_roof']:.0f}% of roof)", (r["intensity"], r["achieved"]), xytext=(8, -4),
-                    textcoords="offset points", color=ink, fontsize=8.5)
+        left = r["group"] == "Gemma-4-26B (real)"
+        ax.annotate(f"{label}  ({r['pct_of_roof']:.0f}% of roof)", (r["intensity"], r["achieved"]),
+                    xytext=(-10 if left else 8, -4), textcoords="offset points", ha="right" if left else "left",
+                    color=ink, fontsize=8.5)
 
     ax.set_xscale("log")
     ax.set_yscale("log")
-    ax.set_xlim(1e-2, 1e3)
-    ax.set_ylim(0.1, P * P * 2.5)
+    ax.set_xlim(1e-1, 1e2)
+    ax.set_ylim(1, P * P * 2.5)
+    # DRAM roof label along the sloped roof (its angle on screen depends on the axes' size, so set after the limits).
+    fig.canvas.draw()
+    (x0, y0), (x1, y1) = ax.transData.transform([(1, bpc), (10, 10 * bpc)])
+    ax.annotate(f"DRAM roof: {bpc} B/cycle ({bpc * clock:g} GB/s)", (ridge / 3.2, ridge / 3.2 * bpc), xytext=(-4, 7),
+                textcoords="offset points", rotation=np.degrees(np.arctan2(y1 - y0, x1 - x0)), rotation_mode="anchor",
+                ha="left", color=ink2, fontsize=8.5)
     ax.set_xlabel("arithmetic intensity (MACs per DRAM byte)", color=ink)
     ax.set_ylabel("achieved MACs per cycle", color=ink)
     ax.set_title("rtv_accel roofline (simulated cycles)", color=ink, loc="left", fontsize=12)
@@ -154,6 +186,7 @@ def main():
     clock = hal.get("clock_ghz", 1.0)
 
     rows = analyse(expert_gemm_points() + [tiny_gemma4_point()] + real_gemma_points(), P, bpc)
+    before = analyse(before_points(), P, bpc)
     print(f"Chip: {P}x{P} PE array ({P * P} MAC/cycle), {bpc} B/cycle DRAM, {hal['dram_latency_cycles']}-cycle latency, "
           f"{clock:g} GHz. Ridge point {P * P / bpc:g} MAC/byte.\n")
     print("| program | MAC/byte | MAC/cycle | % of roof | PE busy | DMA busy | load-wait stall | vector busy |")
@@ -161,9 +194,16 @@ def main():
     for r in rows:
         print(f"| {r['name']} | {r['intensity']:.2f} | {r['achieved']:.2f} | {r['pct_of_roof']:.1f}% | "
               f"{r['pe_busy_frac']:.0%} | {r['dma_busy_frac']:.0%} | {r['stall_load_frac']:.0%} | {r['vec_busy_frac']:.0%} |")
-    json.dump(dict(hal=dict(pe_array_dim=P, dram_bytes_per_cycle=bpc, clock_ghz=clock), rows=rows),
+    print("\nBefore step-tagged prefetch (per-operand tags, at most 4 steps in flight):\n")
+    print("| program | cycles before | cycles now | speedup | % of roof before -> now |")
+    print("|---|---|---|---|---|")
+    for b in before:
+        r = next(r for r in rows if r["name"] == b["name"])
+        print(f"| {b['name']} | {b['db']:,} | {r['db']:,} | {b['db'] / r['db']:.2f}x | "
+              f"{b['pct_of_roof']:.0f}% -> {r['pct_of_roof']:.0f}% |")
+    json.dump(dict(hal=dict(pe_array_dim=P, dram_bytes_per_cycle=bpc, clock_ghz=clock), rows=rows, before=before),
               open(a.out, "w"), indent=1)
-    plot(rows, P, bpc, clock, a.png)
+    plot(rows, before, P, bpc, clock, a.png)
     print(f"\nwrote {os.path.relpath(a.out, ROOT)}, {os.path.relpath(a.png, ROOT)}")
 
 
