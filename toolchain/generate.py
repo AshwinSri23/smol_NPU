@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-generate.py — host-side "prompt in, tokens out" driver for the rtv_accel
+generate.py — host-side "prompt in, tokens out" driver for the smol_NPU
 NPU: a real Qwen3 checkpoint (toolchain/checkpoint_loader.py), tokenized
 with a real BPE tokenizer (the `tokenizers` library reading the
 checkpoint's own tokenizer.json directly -- no torch, same reasoning

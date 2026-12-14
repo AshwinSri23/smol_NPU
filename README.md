@@ -1,6 +1,6 @@
-# rtv_accel
+# smol_NPU
 
-[![CI](https://github.com/AshwinSri23/rtv_accel/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/AshwinSri23/rtv_accel/actions/workflows/ci.yml)
+[![CI](https://github.com/AshwinSri23/smol_NPU/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/AshwinSri23/smol_NPU/actions/workflows/ci.yml)
 
 A simulated AI chip, together with a compiler that allows a real language model to run on it.
 
@@ -25,7 +25,7 @@ across several turns.
 - **The whole stack:** its own instruction set, a C++ cycle-level simulator, a TVM compiler backend and an early Linux
   driver. 56 tests run in CI, together with a gate that fails if any program's cycle count changes.
 
-![rtv_accel roofline: before and after step-tagged prefetch](bench/data/roofline.png)
+![smol_NPU roofline: before and after step-tagged prefetch](bench/data/roofline.png)
 
 *Each point is a program on the simulated chip. Hollow markers are the same programs before the prefetch change.
 The sloped line is the DRAM bandwidth limit and the flat line is the 16x16 array's compute limit. Details are in
@@ -240,7 +240,7 @@ compile ahead of time (`RTV_COMPILE_WORKERS`). By default, their number is chose
 full model on a 31 GB machine, and up to 3 for small models), and setting `RTV_COMPILE_WORKERS=0` turns them off when
 memory is limited.
 
-**Try it in a container, with no setup.** `docker build -t rtv_accel . && docker run --rm rtv_accel` builds the simulator
+**Try it in a container, with no setup.** `docker build -t smol_npu . && docker run --rm smol_npu` builds the simulator
 and runs the small random Gemma-4, checking it against the saved Hugging Face reference with no download, followed by a
 short cycle sweep. The tiny model produces random text, while the real 26B model requires the GGUF file as described
 above.

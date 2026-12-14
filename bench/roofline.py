@@ -163,7 +163,7 @@ def plot(rows, before, P, bpc, clock, path):
                 ha="left", color=ink2, fontsize=8.5)
     ax.set_xlabel("arithmetic intensity (MACs per DRAM byte)", color=ink)
     ax.set_ylabel("achieved MACs per cycle", color=ink)
-    ax.set_title("rtv_accel roofline (simulated cycles)", color=ink, loc="left", fontsize=12)
+    ax.set_title("smol_NPU roofline (simulated cycles)", color=ink, loc="left", fontsize=12)
     ax.grid(True, which="major", color=grid, lw=0.8)
     for s in ("top", "right"):
         ax.spines[s].set_visible(False)
