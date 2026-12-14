@@ -261,14 +261,14 @@ int main(int argc, char* argv[]) {
     // Where the cycles went. Busy counts are per unit and overlap each other; stall counts are cycles the core sat
     // waiting, by cause, and together with the cycles spent issuing work they make up sim_clock.
     struct Stats {
-        uint64_t macs = 0;        // useful multiply-accumulates: sum of M*N*K over GEMMs
+        uint64_t macs    = 0;        // useful multiply-accumulates: sum of M*N*K over GEMMs
         uint64_t pe_busy = 0, vec_busy = 0, dma_busy = 0;
         uint64_t bytes_loaded = 0, bytes_stored = 0;
-        uint64_t stall_load = 0;  // WAIT_SYNC waiting for a load to land
+        uint64_t stall_load  = 0;  // WAIT_SYNC waiting for a load to land
         uint64_t stall_store = 0; // STORE waiting for the DMA engine and its own transfer
         uint64_t stall_drain = 0; // an SRAM reader waiting for the systolic array to drain
     } st;
-    auto vec_cycles = [&](uint64_t rows, uint64_t cols) { return rows * ((cols + vec_lanes - 1) / vec_lanes); };
+    auto vec_cycles     = [&](uint64_t rows, uint64_t cols) { return rows * ((cols + vec_lanes - 1) / vec_lanes); };
     uint32_t tree_depth = 0;
     while ((1u << tree_depth) < vec_lanes) ++tree_depth;
     // Instructions that read SRAM produced by a GEMM wait for the array to drain first.
@@ -494,14 +494,13 @@ int main(int argc, char* argv[]) {
     // key=value timing breakdown, appended to the serve reply and printed in the standalone report.
     auto stats_kv = [&]() {
         char b[512];
-        std::snprintf(b, sizeof b,
-                      "macs=%llu ld_bytes=%llu st_bytes=%llu pe_busy=%llu vec_busy=%llu dma_busy=%llu "
-                      "stall_load=%llu stall_store=%llu stall_drain=%llu",
-                      (unsigned long long)st.macs, (unsigned long long)st.bytes_loaded,
-                      (unsigned long long)st.bytes_stored, (unsigned long long)st.pe_busy,
-                      (unsigned long long)st.vec_busy, (unsigned long long)st.dma_busy,
-                      (unsigned long long)st.stall_load, (unsigned long long)st.stall_store,
-                      (unsigned long long)st.stall_drain);
+        std::snprintf(
+            b, sizeof b,
+            "macs=%llu ld_bytes=%llu st_bytes=%llu pe_busy=%llu vec_busy=%llu dma_busy=%llu "
+            "stall_load=%llu stall_store=%llu stall_drain=%llu",
+            (unsigned long long)st.macs, (unsigned long long)st.bytes_loaded, (unsigned long long)st.bytes_stored,
+            (unsigned long long)st.pe_busy, (unsigned long long)st.vec_busy, (unsigned long long)st.dma_busy,
+            (unsigned long long)st.stall_load, (unsigned long long)st.stall_store, (unsigned long long)st.stall_drain);
         return std::string(b);
     };
 
